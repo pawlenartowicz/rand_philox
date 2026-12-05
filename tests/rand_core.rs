@@ -26,6 +26,18 @@ fn from_seed_matches_new() {
     }
 }
 
+// `seed_from_u64` is the crate's own u64 seeding, not rand_core's PCG32 fill.
+#[test]
+fn seed_from_u64_matches_from_u64_seed() {
+    for s in [0u64, 1, 42, u64::MAX] {
+        let mut a = Philox::seed_from_u64(s);
+        let mut b = Philox::from_u64_seed(s);
+        for _ in 0..8 {
+            assert_eq!(a.next_u32(), b.next_u32(), "seed {s}");
+        }
+    }
+}
+
 // `fill_bytes` is the little-endian word stream: whole words, then a partial
 // tail that consumes one whole word and keeps its leading bytes. The lengths
 // straddle the 256-byte bulk chunk, from a block-aligned and a mid-block start.

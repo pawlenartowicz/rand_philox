@@ -40,6 +40,11 @@ jobs:
       - run: cargo test --target wasm32-wasip1 --lib --tests --locked
         env:
           CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime
+      # simd128 switches the bulk kernel to 8 lanes; pin that path to the scalar stream too.
+      - run: cargo test --target wasm32-wasip1 --lib --tests --locked
+        env:
+          CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime
+          RUSTFLAGS: "-C target-feature=+simd128"
   package:
     runs-on: ubuntu-latest
     steps:

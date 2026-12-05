@@ -77,7 +77,7 @@ pub fn splitmix64(mut z: u64) -> u64 {
 ///
 /// Convention: 23-bit mantissa (`word >> 9`) centred by +0.5 so the result is
 /// never exactly 0 or 1 — an inverse-CDF fed by this never sees a saturating
-/// argument. Floor ≈ 2⁻²⁴, cap ≈ 1 − 2⁻²⁴.
+/// argument. Floor = 2⁻²⁴, cap = 1 − 2⁻²⁴, both exact in `f32`.
 ///
 /// 23 bits rather than 24: in `f32`, values ≥ 2²³ = 8_388_608 have ULP ≥ 1.0, so
 /// `(max_24bit as f32) + 0.5` would round to 2²⁴ and the result would hit 1.0
@@ -119,7 +119,10 @@ pub fn u32_to_unit_f64(word: u32) -> f64 {
 /// [`new`](Self::new) / [`seek`](Self::seek) is a **block index** — Philox's
 /// native 128-bit counter, mapped to its four `u32` words little-endian. One
 /// increment advances by one block = four output words. `seek(c)` positions the
-/// stream at the start of block `c`.
+/// stream at the start of block `c`. The counter wraps mod 2¹²⁸, so reading
+/// past block `u128::MAX` returns to block 0, and a
+/// [`from_u64_seed_stream`](Self::from_u64_seed_stream) stream read past its 2⁶⁴
+/// blocks runs into stream + 1.
 #[derive(Debug, Clone)]
 pub struct Philox {
     key: [u32; 2],
@@ -312,6 +315,7 @@ impl Philox {
     /// the set that would otherwise bias the result.
     ///
     /// `n`: the exclusive upper bound; must be ≥ 1. `n == 1` always returns 0.
+    /// `n == 0` panics in debug builds and returns 0 in release builds.
     /// Returns a value in `[0, n)`.
     #[inline]
     pub fn bounded(&mut self, n: u32) -> u32 {
@@ -385,10 +389,8 @@ mod rand_core_impl {
     /// Seed layout (frozen): 24 bytes = `key[0] ‖ key[1] ‖ counter`, all
     /// little-endian (8-byte key + 16-byte counter). A transparent bijection onto
     /// [`Philox::new`] — no hidden mixing, so a seed round-trips to exactly its
-    /// stream. For low-entropy `u64` seeds use [`Philox::from_u64_seed`], which
-    /// avalanches via SplitMix64. `seed_from_u64` is `rand_core`'s default: PCG32
-    /// fills all 24 bytes (key and counter), so it gives a different stream than
-    /// `from_u64_seed`.
+    /// stream. `seed_from_u64(s)` is [`Philox::from_u64_seed`]`(s)`: the key is
+    /// SplitMix64 of `s` and the counter starts at 0.
     impl SeedableRng for Philox {
         type Seed = [u8; 24];
 
@@ -399,6 +401,11 @@ mod rand_core_impl {
             let mut cb = [0u8; 16];
             cb.copy_from_slice(&seed[8..24]);
             Philox::new([k0, k1], u128::from_le_bytes(cb))
+        }
+
+        #[inline]
+        fn seed_from_u64(state: u64) -> Self {
+            Philox::from_u64_seed(state)
         }
     }
 }

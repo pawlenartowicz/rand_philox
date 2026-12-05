@@ -11,7 +11,7 @@ Philox4x32-10, the counter-based generator of Salmon et al. (2011), for Rust. Ev
 
 Use it when results must replicate exactly: parallel simulations, resampling, permutation tests. Because draw *k* of stream *s* does not depend on how many draws came before it, splitting work across threads does not change the numbers.
 
-Do not use it for cryptography; use [`rand_chacha`] instead. For single-threaded throughput where per-draw addressing does not matter, `rand_xoshiro` and `rand_pcg` are faster.
+Do not use it for cryptography; use a cryptographic generator such as ChaCha20 instead. For single-threaded throughput where per-draw addressing does not matter, xoshiro and PCG are faster.
 
 ## Install
 
@@ -60,7 +60,7 @@ These fix the output stream; changing any of them changes every draw.
 - **`bounded(n)`.** Integer in `[0, n)` by Lemire's (2019) method, with no modulo bias. It takes one word per attempt and rejects when the low 32 bits of `word · n` fall below `2³² mod n`. `n` must be at least 1.
 - **`u32_to_unit_f64(w)`.** `(w + 0.5) / 2³²`, exact in `f64`, in [2⁻³³, 1 − 2⁻³³]. Never 0 or 1, so it is safe to feed into an inverse CDF.
 - **`u32_to_unit_f32(w)`.** `((w >> 9) + 0.5) / 2²³`, in [2⁻²⁴, 1 − 2⁻²⁴]. Only 23 bits are used because with 24 the largest value would round to 1.0 in `f32`.
-- **`SeedableRng` seed.** 24 bytes: key word 0, key word 1, then the 16-byte counter, all little-endian, passed to `Philox::new` without mixing. `seed_from_u64` is `rand_core`'s default implementation (PCG32 fills all 24 bytes), so it gives a different stream from `from_u64_seed`.
+- **`SeedableRng` seed.** 24 bytes: key word 0, key word 1, then the 16-byte counter, all little-endian, passed to `Philox::new` without mixing. `seed_from_u64(s)` is `from_u64_seed(s)`.
 
 ## Reproducibility
 
@@ -89,6 +89,4 @@ The crate provides the random number source for [CommonStats](https://crates.io/
 Dual-licensed under `MIT OR Apache-2.0`, at your option.
 
 ---
-**Paweł Lenartowicz** · [Freestyler Scientist](https://freestylerscientist.pl) · [GitHub](https://github.com/pawlenartowicz/) · [ORCID](https://orcid.org/0000-0002-6906-7217)
-
-[`rand_chacha`]: https://crates.io/crates/rand_chacha
+**Paweł Lenartowicz** · [Personal site](https://pawlenartowicz.pl) · [GitHub](https://github.com/pawlenartowicz/) · [ORCID](https://orcid.org/0000-0002-6906-7217)
