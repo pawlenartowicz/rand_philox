@@ -12,9 +12,9 @@
 //!   a word to a float on the open interval (0, 1). These two are the only
 //!   floating-point code in the crate.
 //! - [`Philox`]: a generator over `(key, counter)` with [`Philox::next_u32`],
-//!   [`Philox::next_u64`], [`Philox::fill_u32`], [`Philox::bounded`],
-//!   [`Philox::seek`] and [`Philox::key`]; [`Philox::from_u64_seed_stream`] opens one of 2⁶⁴ streams
-//!   per seed.
+//!   [`Philox::next_u64`], [`Philox::fill_u32`], [`Philox::fill_u32_inline`],
+//!   [`Philox::bounded`], [`Philox::seek`] and [`Philox::key`];
+//!   [`Philox::from_u64_seed_stream`] opens one of 2⁶⁴ streams per seed.
 //! - With the default `rand_core` feature: [`rand_core::TryRng`] and
 //!   [`rand_core::SeedableRng`], hence `Rng` / `RngCore`.
 //!
@@ -51,7 +51,7 @@
 mod philox;
 
 pub use philox::philox4x32_10;
-use philox::{philox4x32_10_lanes, LANES};
+use philox::{philox4x32_10_lanes, LANES, LOW_MUL32};
 
 /// The SplitMix64 output function (David Stafford's "Mix13" finalizer, also used
 /// by Java's `SplittableRandom`). Mixes a raw `u64` seed into well-separated
@@ -148,13 +148,21 @@ fn counter_words(c: u128) -> [u32; 4] {
 /// line: inlined into `fill_u32` it compiles slower on `wasm32` with `simd128`.
 #[inline(never)]
 fn fill_run(key: [u32; 2], w0: u32, hi: [u32; 3], out: &mut [u32]) {
+    fill_run_inline::<LOW_MUL32>(key, w0, hi, out);
+}
+
+/// Body of [`fill_run`], always inlined. [`Philox::fill_u32_inline`] passes
+/// `MUL32 = true` on SIMD targets: it runs inside code compiled with AVX2 on
+/// x86_64, where the 32-bit multiply is the faster form (see `LOW_MUL32`).
+#[inline(always)]
+fn fill_run_inline<const MUL32: bool>(key: [u32; 2], w0: u32, hi: [u32; 3], out: &mut [u32]) {
     let mut ctr = w0;
     for chunk in out.chunks_exact_mut(4 * LANES) {
         let mut c = [[0; LANES], [hi[0]; LANES], [hi[1]; LANES], [hi[2]; LANES]];
         for (l, w) in (0u32..).zip(&mut c[0]) {
             *w = ctr.wrapping_add(l);
         }
-        philox4x32_10_lanes(&mut c, key);
+        philox4x32_10_lanes::<MUL32>(&mut c, key);
         for (l, block) in chunk.chunks_exact_mut(4).enumerate() {
             for (out, word) in block.iter_mut().zip(&c) {
                 *out = word[l];
@@ -241,17 +249,27 @@ impl Philox {
     /// buffer is exhausted and advances the block counter; the refill is keyed by
     /// `(key, counter)`, not by carried state, so the stream reproduces across a
     /// block boundary exactly.
-    #[inline]
+    // Always inlined on native targets, with the block computation split into
+    // `refill`: as one function it is too large to inline, and every word pays a
+    // full call. Plain `inline` on wasm32, where always-inline made `next_u32`
+    // about 40% slower under V8.
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
     pub fn next_u32(&mut self) -> u32 {
         // `>=` (not `==`) lets the optimizer drop the bounds check on `buf`.
         if self.buf_pos >= 4 {
-            self.buf = philox4x32_10(counter_words(self.counter), self.key);
-            self.counter = self.counter.wrapping_add(1);
-            self.buf_pos = 0;
+            self.refill();
         }
         let w = self.buf[self.buf_pos];
         self.buf_pos += 1;
         w
+    }
+
+    #[inline]
+    fn refill(&mut self) {
+        self.buf = philox4x32_10(counter_words(self.counter), self.key);
+        self.counter = self.counter.wrapping_add(1);
+        self.buf_pos = 0;
     }
 
     /// Fill `dest` with the next `dest.len()` stream words: exactly the words,
@@ -261,6 +279,27 @@ impl Philox {
     /// SIMD targets; prefer this over a `next_u32` loop when you need many
     /// words at once.
     pub fn fill_u32(&mut self, dest: &mut [u32]) {
+        self.fill_with::<false>(dest);
+    }
+
+    /// [`fill_u32`](Self::fill_u32), always inlined: the same words and the same
+    /// end state.
+    ///
+    /// For callers that pick CPU features at runtime. Inlined into a function
+    /// compiled with AVX2 on x86_64 (for example a `pulp::WithSimd` body run
+    /// through `pulp::x86::V3`), the multi-block kernel is compiled for AVX2
+    /// instead of the build's baseline, about 1.4× faster than `fill_u32` there.
+    /// Call it only in such code. Elsewhere use `fill_u32`: on x86_64 without
+    /// AVX2 this kernel form is about 1.5× slower than `fill_u32`'s, and on
+    /// `wasm32` with `simd128` inlining makes it slower.
+    #[inline(always)]
+    pub fn fill_u32_inline(&mut self, dest: &mut [u32]) {
+        self.fill_with::<true>(dest);
+    }
+
+    /// Body of the two fills; `INLINE` picks the always-inlined run kernel.
+    #[inline(always)]
+    fn fill_with<const INLINE: bool>(&mut self, dest: &mut [u32]) {
         // Finish the current block so the loops below start block-aligned.
         let (head, dest) = dest.split_at_mut((4 - self.buf_pos).min(dest.len()));
         for w in head {
@@ -283,8 +322,14 @@ impl Philox {
                 continue;
             }
             let steps = (rest.len() / (4 * bps)).min(room);
-            let (run, tail) = rest.split_at_mut(4 * bps * steps);
-            fill_run(self.key, w0, [w1, w2, w3], run);
+            let (chunk, tail) = rest.split_at_mut(4 * bps * steps);
+            // A direct call (not a closure or fn-item argument, which goes
+            // through a non-inlined `Fn::call` shim) keeps the inline path inline.
+            if INLINE {
+                fill_run_inline::<{ philox::SIMD }>(self.key, w0, [w1, w2, w3], chunk);
+            } else {
+                fill_run(self.key, w0, [w1, w2, w3], chunk);
+            }
             self.counter = self.counter.wrapping_add((bps * steps) as u128);
             rest = tail;
         }
@@ -315,11 +360,14 @@ impl Philox {
     /// the set that would otherwise bias the result.
     ///
     /// `n`: the exclusive upper bound; must be ≥ 1. `n == 1` always returns 0.
-    /// `n == 0` panics in debug builds and returns 0 in release builds.
     /// Returns a value in `[0, n)`.
+    ///
+    /// # Panics
+    ///
+    /// If `n == 0`: the range `[0, 0)` is empty.
     #[inline]
     pub fn bounded(&mut self, n: u32) -> u32 {
-        debug_assert!(n >= 1, "bounded: n must be >= 1");
+        assert!(n >= 1, "bounded: n must be >= 1");
         let n64 = u64::from(n);
         let mut m = u64::from(self.next_u32()) * n64;
         let mut lo = m as u32; // low 32 bits of the product
@@ -478,27 +526,35 @@ mod tests {
         }
     }
 
-    // The bulk path must be invisible: same words and same end state as a
-    // `next_u32` loop, from every in-block offset, across the multi-lane chunk
-    // boundary, and across the 128-bit counter wrap (lane counters carry).
+    // The bulk paths (`fill_u32`, `fill_u32_inline`) must be invisible: same
+    // words and same end state as a `next_u32` loop, from every in-block offset,
+    // across the multi-lane chunk boundary, and across the 128-bit counter wrap
+    // (lane counters carry).
     #[test]
     fn fill_u32_equals_next_u32_loop() {
         let mut buf = [0u32; 4 * LANES * 2 + 7];
         for start in [0u128, 5, u128::MAX - 9, (1u128 << 64) - 3] {
             for skip in 0..4 {
-                for len in [0, 1, 3, 4, 5, 4 * LANES - 1, 4 * LANES, buf.len()] {
+                for (len, inline) in [0, 1, 3, 4, 5, 4 * LANES - 1, 4 * LANES, buf.len()]
+                    .into_iter()
+                    .flat_map(|len| [(len, false), (len, true)])
+                {
                     let mut seq = Philox::new([0x1234_5678, 0x9abc_def0], start);
                     let mut bulk = seq.clone();
                     for _ in 0..skip {
                         seq.next_u32();
                         bulk.next_u32();
                     }
-                    bulk.fill_u32(&mut buf[..len]);
+                    if inline {
+                        bulk.fill_u32_inline(&mut buf[..len]);
+                    } else {
+                        bulk.fill_u32(&mut buf[..len]);
+                    }
                     for (i, &w) in buf[..len].iter().enumerate() {
                         assert_eq!(
                             w,
                             seq.next_u32(),
-                            "start {start} skip {skip} len {len} word {i}"
+                            "inline {inline} start {start} skip {skip} len {len} word {i}"
                         );
                     }
                     for _ in 0..5 {

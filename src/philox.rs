@@ -55,7 +55,7 @@ pub fn philox4x32_10(ctr: [u32; 4], mut key: [u32; 2]) -> [u32; 4] {
 
 /// Whether the lane loop compiles to SIMD code: NEON, SSE2/AVX2, and `wasm32`
 /// with `simd128`.
-const SIMD: bool = cfg!(any(
+pub(crate) const SIMD: bool = cfg!(any(
     target_arch = "x86_64",
     target_arch = "aarch64",
     all(target_arch = "wasm32", target_feature = "simd128")
@@ -75,16 +75,24 @@ pub(crate) const LANES: usize = if !SIMD {
     16
 };
 
-/// Low product half as a native 32-bit multiply (the multiply-high shape LLVM
-/// vectorizes) or taken from the widening product (faster as scalar code).
-const LOW_MUL32: bool = SIMD;
+/// Whether [`philox4x32_10_lanes`] takes the low product half from a native
+/// 32-bit multiply (`true`) or from the widening 64-bit product it computes
+/// anyway (`false`), for the build's own target features. The 32-bit multiply
+/// is faster where the vector unit has a cheap one: NEON, `simd128`, AVX2.
+/// x86_64 below AVX2 has none (SSE2) or a slow one (SSE4.1 `pmulld`), and there
+/// the widening product is faster. Bulk fill, ns per word on one x86_64 core at
+/// 2.2 GHz, 32-bit multiply vs widening product: SSE2 2.31 vs 1.54, SSE4.1
+/// 1.69 vs 1.60, AVX2 1.08 vs 1.52. Scalar code: widening product.
+pub(crate) const LOW_MUL32: bool =
+    SIMD && (cfg!(not(target_arch = "x86_64")) || cfg!(target_feature = "avx2"));
 
 /// [`philox4x32_10`] on `LANES` independent blocks at once, struct-of-arrays:
 /// `c[w][l]` is counter word `w` of lane `l` on entry and output word `w` on
 /// exit. Lane `l` computes exactly `philox4x32_10` of its own counter, so the
-/// result is bit-identical to `LANES` scalar calls.
+/// result is bit-identical to `LANES` scalar calls. `MUL32` picks how the low
+/// product half is formed (see [`LOW_MUL32`]); both forms give the same bits.
 #[inline(always)]
-pub(crate) fn philox4x32_10_lanes(c: &mut [[u32; LANES]; 4], mut key: [u32; 2]) {
+pub(crate) fn philox4x32_10_lanes<const MUL32: bool>(c: &mut [[u32; LANES]; 4], mut key: [u32; 2]) {
     let [mut x0, mut x1, mut x2, mut x3] = *c;
     for r in 0..10 {
         if r > 0 {
@@ -97,7 +105,7 @@ pub(crate) fn philox4x32_10_lanes(c: &mut [[u32; LANES]; 4], mut key: [u32; 2]) 
             let p1 = u64::from(x2[l]) * u64::from(PHILOX_M1);
             n[0][l] = (p1 >> 32) as u32 ^ x1[l] ^ key[0];
             n[2][l] = (p0 >> 32) as u32 ^ x3[l] ^ key[1];
-            if LOW_MUL32 {
+            if MUL32 {
                 n[1][l] = x2[l].wrapping_mul(PHILOX_M1);
                 n[3][l] = x0[l].wrapping_mul(PHILOX_M0);
             } else {

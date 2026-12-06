@@ -56,8 +56,8 @@ These fix the output stream; changing any of them changes every draw.
 - **`from_u64_seed(seed)`.** Key = `splitmix64(seed)`, low 32 bits as key word 0 and high 32 bits as key word 1. `splitmix64` here is the SplitMix64 output function (Stafford's Mix13) applied to `seed` directly, without SplitMix64's golden-ratio increment, so `splitmix64(0) == 0`. The counter starts at 0.
 - **`from_u64_seed_stream(seed, stream)`.** Same key; `stream` goes in the top 64 bits of the counter. That gives 2⁶⁴ streams per seed, each 2⁶⁴ blocks long. Stream 0 is `from_u64_seed(seed)`. `seek` still takes the full counter: block `b` of stream `s` is `seek((u128::from(s) << 64) | u128::from(b))`.
 - **`next_u64`.** Two consecutive words, low word first: `lo | (hi << 32)`.
-- **`fill_u32` / `fill_bytes`.** The same words as repeated `next_u32` calls, and the generator ends in the same state. `fill_bytes` writes each word little-endian; a tail shorter than four bytes uses the leading bytes of one more word.
-- **`bounded(n)`.** Integer in `[0, n)` by Lemire's (2019) method, with no modulo bias. It takes one word per attempt and rejects when the low 32 bits of `word · n` fall below `2³² mod n`. `n` must be at least 1.
+- **`fill_u32` / `fill_u32_inline` / `fill_bytes`.** The same words as repeated `next_u32` calls, and the generator ends in the same state. `fill_bytes` writes each word little-endian; a tail shorter than four bytes uses the leading bytes of one more word.
+- **`bounded(n)`.** Integer in `[0, n)` by Lemire's (2019) method, with no modulo bias. It takes one word per attempt and rejects when the low 32 bits of `word · n` fall below `2³² mod n`. `n` must be at least 1; `bounded(0)` panics.
 - **`u32_to_unit_f64(w)`.** `(w + 0.5) / 2³²`, exact in `f64`, in [2⁻³³, 1 − 2⁻³³]. Never 0 or 1, so it is safe to feed into an inverse CDF.
 - **`u32_to_unit_f32(w)`.** `((w >> 9) + 0.5) / 2²³`, in [2⁻²⁴, 1 − 2⁻²⁴]. Only 23 bits are used because with 24 the largest value would round to 1.0 in `f32`.
 - **`SeedableRng` seed.** 24 bytes: key word 0, key word 1, then the 16-byte counter, all little-endian, passed to `Philox::new` without mixing. `seed_from_u64(s)` is `from_u64_seed(s)`.
@@ -70,7 +70,9 @@ Everything except the two float helpers uses integer arithmetic only, the float 
 
 ## Performance
 
-`next_u32` generates one four-word block at a time. `fill_u32` and `fill_bytes` generate several blocks at once straight into the output, with no `unsafe` and no target-specific code: 16 blocks in a form the compiler vectorizes on x86_64 and aarch64, 8 on `wasm32` with `simd128`, and 2 elsewhere (including default `wasm32`). Compared with a `next_u32` loop they are about 2.4× faster on Apple M-series, 1.9× on x86_64 (baseline SSE2), and 1.8× (default) to 2.8× (`simd128`) on `wasm32`, under both wasmtime and V8. Use them when you need many words.
+`next_u32` generates one four-word block at a time. `fill_u32` and `fill_bytes` generate several blocks at once straight into the output, with no `unsafe` and no target-specific code: 16 blocks in a form the compiler vectorizes on x86_64 and aarch64, 8 on `wasm32` with `simd128`, and 2 elsewhere (including default `wasm32`). Compared with a `next_u32` loop they are about 2.9× faster on Apple M4, 2.3× on x86_64 (baseline SSE2), and on `wasm32` about 2.0× (default, wasmtime and V8) and 1.9× (wasmtime) or 1.5× (V8) with `simd128`. Use them when you need many words.
+
+The crate picks no CPU features at runtime. `fill_u32_inline` is `fill_u32` marked always-inline, for callers that do: inlined into code compiled for wider SIMD, such as a [`pulp`](https://crates.io/crates/pulp) dispatch body running with AVX2 on x86_64, the bulk kernel is compiled for that instruction set instead of the SSE2 baseline. Elsewhere use `fill_u32`; inlining makes `wasm32` with `simd128` slower.
 
 ## Citing
 
