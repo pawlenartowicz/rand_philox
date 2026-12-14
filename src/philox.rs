@@ -61,16 +61,18 @@ pub(crate) const SIMD: bool = cfg!(any(
     all(target_arch = "wasm32", target_feature = "simd128")
 ));
 
-/// Blocks evaluated together by [`philox4x32_10_lanes`], per target. Measured
-/// in CPU cycles per word on a 100k-word run (wasm under both wasmtime and V8):
-/// 16 lanes vectorize on NEON and SSE2/AVX2; on `wasm32` with `simd128`, 8
-/// lanes (6.8 / 7.0 cycles; 16 lanes: 10.8 / 12.2). Without SIMD (default
-/// `wasm32` and any other target), 2 lanes of plain scalar code (8.7 / 7.0
-/// on `wasm32`; wider arrays spill to memory).
+/// Blocks evaluated together by [`philox4x32_10_lanes`], per target. 16 lanes
+/// vectorize on NEON and SSE2/AVX2. Without SIMD (default `wasm32` and any
+/// other target), 2 lanes of plain scalar code (wider arrays spill to memory).
+/// On `wasm32` with `simd128`, 4 lanes. `fill_u32` ns per word, wasmtime / V8
+/// (Node 22), one core at 2.2 GHz: 4 lanes 3.66 / 4.11, 8 lanes 4.35 / 4.84,
+/// 2 lanes 5.75 / 4.66; the default `wasm32` build 3.97 / 3.14. Turning the
+/// lane loop off in a `simd128` build does not recover the default build's
+/// speed: LLVM vectorizes the 2-lane loop itself (7.56 / 5.29).
 pub(crate) const LANES: usize = if !SIMD {
     2
 } else if cfg!(target_arch = "wasm32") {
-    8
+    4
 } else {
     16
 };
@@ -82,7 +84,8 @@ pub(crate) const LANES: usize = if !SIMD {
 /// x86_64 below AVX2 has none (SSE2) or a slow one (SSE4.1 `pmulld`), and there
 /// the widening product is faster. Bulk fill, ns per word on one x86_64 core at
 /// 2.2 GHz, 32-bit multiply vs widening product: SSE2 2.31 vs 1.54, SSE4.1
-/// 1.69 vs 1.60, AVX2 1.08 vs 1.52. Scalar code: widening product.
+/// 1.69 vs 1.60, AVX2 1.08 vs 1.52; `wasm32` `simd128` at 4 lanes, wasmtime /
+/// V8: 3.66 / 4.11 vs 5.66 / 5.29. Scalar code: widening product.
 pub(crate) const LOW_MUL32: bool =
     SIMD && (cfg!(not(target_arch = "x86_64")) || cfg!(target_feature = "avx2"));
 

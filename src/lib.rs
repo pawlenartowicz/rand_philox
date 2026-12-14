@@ -50,6 +50,7 @@
 
 mod philox;
 
+use core::num::NonZeroU32;
 pub use philox::philox4x32_10;
 use philox::{philox4x32_10_lanes, LANES, LOW_MUL32};
 
@@ -359,15 +360,11 @@ impl Philox {
     /// only when the low 32 bits fall below the threshold `t = 2³² mod n`, exactly
     /// the set that would otherwise bias the result.
     ///
-    /// `n`: the exclusive upper bound; must be ≥ 1. `n == 1` always returns 0.
+    /// `n`: the exclusive upper bound. `n == 1` always returns 0.
     /// Returns a value in `[0, n)`.
-    ///
-    /// # Panics
-    ///
-    /// If `n == 0`: the range `[0, 0)` is empty.
     #[inline]
-    pub fn bounded(&mut self, n: u32) -> u32 {
-        assert!(n >= 1, "bounded: n must be >= 1");
+    pub fn bounded(&mut self, n: NonZeroU32) -> u32 {
+        let n = n.get();
         let n64 = u64::from(n);
         let mut m = u64::from(self.next_u32()) * n64;
         let mut lo = m as u32; // low 32 bits of the product
@@ -592,7 +589,7 @@ mod tests {
                         break (m >> 32) as u32;
                     }
                 };
-                assert_eq!(r.bounded(n), want, "bounded({n})");
+                assert_eq!(r.bounded(NonZeroU32::new(n).unwrap()), want, "bounded({n})");
             }
         }
     }

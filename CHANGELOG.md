@@ -2,6 +2,14 @@
 
 All notable changes to this crate will be documented in this file.
 
+## [0.3.0] — 2026-12-13
+
+Every method returns the same words as in 0.2.2. The `bounded` signature changes, so callers must update.
+
+- Changed: `bounded` takes `n: NonZeroU32` instead of `u32`. It no longer panics: the type rules out `n == 0`. Build the bound with `NonZeroU32::new(n)`, which returns `None` for 0.
+- Faster: `fill_u32` and `fill_bytes` on `wasm32` with `simd128` run 4 lanes instead of 8: 4.35 to 3.66 ns per word under wasmtime, 4.84 to 4.11 under V8 (Node 22), one core at 2.2 GHz. The default `wasm32` build, without `simd128`, is still faster under V8 (3.14).
+- Docs: the README has a section on choosing the fastest options (buffer sizes, parallel streams, `seek`, AVX2 on x86_64, `simd128` on wasm32).
+
 ## [0.2.2] — 2026-12-06
 
 Every method returns the same words as in 0.2.1, except `SeedableRng::seed_from_u64`.
