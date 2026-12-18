@@ -128,9 +128,22 @@ pub fn u32_to_unit_f64(word: u32) -> f64 {
 pub struct Philox {
     key: [u32; 2],
     counter: u128, // next block to generate
-    buf: [u32; 4],
-    buf_pos: usize, // 0..=4; 4 = exhausted, refill on next draw
+    buf: [u32; BUF],
+    buf_pos: usize, // 0..=BUF; BUF = exhausted, refill on next draw
+    singles: u8,    // refills left that compute one block only
 }
+
+/// Words buffered by [`Philox::next_u32`]: one step of the multi-block kernel
+/// (`LANES` blocks), so a long stream is generated at the speed of
+/// [`Philox::fill_u32`].
+const BUF: usize = 4 * LANES;
+
+/// Refills after [`Philox::new`] or [`Philox::seek`] that compute a single block
+/// before `next_u32` switches to whole kernel steps, so a short stream does not
+/// pay for words it never reads. With 8, a stream of any length costs at most
+/// about 17% more than with one-block refills (at 32 words), and streams of 128
+/// words and more are faster.
+const SINGLES: u8 = 8;
 
 /// Split a 128-bit block counter into Philox's four little-endian counter words.
 #[inline]
@@ -141,6 +154,16 @@ fn counter_words(c: u128) -> [u32; 4] {
         (c >> 64) as u32,
         (c >> 96) as u32,
     ]
+}
+
+/// The block at `counter`, written straight into `out`. When not inlined, the
+/// counter arrives in registers and the words are stored once, into `out`: a
+/// block returned by value comes back through a stack copy, and reading that
+/// copy (or the `u128` counter) with one 16-byte load right after narrower
+/// stores stalls the CPU on store forwarding, about 35 cycles per refill.
+#[inline]
+fn block_into(counter: u128, key: [u32; 2], out: &mut [u32; 4]) {
+    *out = philox::rounds(counter_words(counter), key);
 }
 
 /// Blocks `w0, w0 + 1, …` (counter words 1–3 fixed to `hi`) written to `out`,
@@ -186,8 +209,9 @@ impl Philox {
         Self {
             key,
             counter,
-            buf: [0; 4],
-            buf_pos: 4,
+            buf: [0; BUF],
+            buf_pos: BUF,
+            singles: SINGLES,
         }
     }
 
@@ -243,11 +267,12 @@ impl Philox {
     #[inline]
     pub fn seek(&mut self, counter: u128) {
         self.counter = counter;
-        self.buf_pos = 4;
+        self.buf_pos = BUF;
+        self.singles = SINGLES;
     }
 
-    /// Next pseudo-random 32-bit word. Refills a four-word Philox block when the
-    /// buffer is exhausted and advances the block counter; the refill is keyed by
+    /// Next pseudo-random 32-bit word. Refills the buffer when it is exhausted
+    /// and advances the block counter; the refill is keyed by
     /// `(key, counter)`, not by carried state, so the stream reproduces across a
     /// block boundary exactly.
     // Always inlined on native targets, with the block computation split into
@@ -258,7 +283,7 @@ impl Philox {
     #[cfg_attr(target_arch = "wasm32", inline)]
     pub fn next_u32(&mut self) -> u32 {
         // `>=` (not `==`) lets the optimizer drop the bounds check on `buf`.
-        if self.buf_pos >= 4 {
+        if self.buf_pos >= BUF {
             self.refill();
         }
         let w = self.buf[self.buf_pos];
@@ -266,11 +291,22 @@ impl Philox {
         w
     }
 
+    /// One block into the end of the buffer while `singles` lasts, and where a
+    /// kernel step would carry out of counter word 0; otherwise `LANES` blocks.
     #[inline]
     fn refill(&mut self) {
-        self.buf = philox4x32_10(counter_words(self.counter), self.key);
-        self.counter = self.counter.wrapping_add(1);
-        self.buf_pos = 0;
+        let [w0, w1, w2, w3] = counter_words(self.counter);
+        if self.singles > 0 || u32::MAX - w0 < LANES as u32 {
+            self.singles = self.singles.saturating_sub(1);
+            let (_, last) = self.buf.split_last_chunk_mut::<4>().unwrap();
+            block_into(self.counter, self.key, last);
+            self.counter = self.counter.wrapping_add(1);
+            self.buf_pos = BUF - 4;
+        } else {
+            fill_run(self.key, w0, [w1, w2, w3], &mut self.buf);
+            self.counter = self.counter.wrapping_add(LANES as u128);
+            self.buf_pos = 0;
+        }
     }
 
     /// Fill `dest` with the next `dest.len()` stream words: exactly the words,
@@ -301,11 +337,9 @@ impl Philox {
     /// Body of the two fills; `INLINE` picks the always-inlined run kernel.
     #[inline(always)]
     fn fill_with<const INLINE: bool>(&mut self, dest: &mut [u32]) {
-        // Finish the current block so the loops below start block-aligned.
-        let (head, dest) = dest.split_at_mut((4 - self.buf_pos).min(dest.len()));
-        for w in head {
-            *w = self.next_u32();
-        }
+        // Empty the buffer so the loops below start block-aligned.
+        let (head, dest) = dest.split_at_mut((BUF - self.buf_pos).min(dest.len()));
+        self.copy_buffered(head);
         // Runs of whole steps counted in a `u32` copy of counter word 0 (the
         // `u128` is touched once per run: costly where the widest integer is
         // 64 bits, e.g. wasm32). A run stops before word 0 would carry.
@@ -315,10 +349,10 @@ impl Philox {
             let [w0, w1, w2, w3] = counter_words(self.counter);
             let room = ((u32::MAX - w0) / bps as u32) as usize;
             if room == 0 {
-                let (step, tail) = rest.split_at_mut(4 * bps);
-                for w in step {
-                    *w = self.next_u32();
-                }
+                // Near the carry `refill` computes single blocks, so one block
+                // of `next_u32` leaves the buffer empty again.
+                let (step, tail) = rest.split_at_mut(4);
+                self.copy_buffered(step);
                 rest = tail;
                 continue;
             }
@@ -334,8 +368,24 @@ impl Philox {
             self.counter = self.counter.wrapping_add((bps * steps) as u128);
             rest = tail;
         }
-        for w in rest {
-            *w = self.next_u32();
+        self.copy_buffered(rest);
+    }
+
+    /// The next `out.len()` words copied out of the buffer, refilling it when
+    /// empty: the words and end state of a `next_u32` loop, without a call per
+    /// word. A fill's head and tail can be most of a kernel step, because the
+    /// single-block refills leave the buffer half a step out of phase.
+    #[inline]
+    fn copy_buffered(&mut self, mut out: &mut [u32]) {
+        while !out.is_empty() {
+            if self.buf_pos >= BUF {
+                self.refill();
+            }
+            let n = (BUF - self.buf_pos).min(out.len());
+            let (now, later) = core::mem::take(&mut out).split_at_mut(n);
+            now.copy_from_slice(&self.buf[self.buf_pos..self.buf_pos + n]);
+            self.buf_pos += n;
+            out = later;
         }
     }
 
@@ -401,12 +451,15 @@ mod rand_core_impl {
 
         #[inline]
         fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Infallible> {
-            // Finish the current block first so every bulk chunk starts
+            // Empty the buffer first so every bulk chunk starts
             // block-aligned and takes `fill_u32`'s multi-block path.
-            let lead = (4 * (4 - self.buf_pos)).min(dst.len() & !3);
+            let lead = (4 * (crate::BUF - self.buf_pos)).min(dst.len() & !3);
             let (head, dst) = dst.split_at_mut(lead);
-            for b in head.chunks_exact_mut(4) {
-                b.copy_from_slice(&self.next_u32().to_le_bytes());
+            let mut buffered = [0u32; crate::BUF];
+            let buffered = &mut buffered[..lead / 4];
+            self.copy_buffered(buffered);
+            for (b, w) in head.chunks_exact_mut(4).zip(&*buffered) {
+                b.copy_from_slice(&w.to_le_bytes());
             }
             let mut chunks = dst.chunks_exact_mut(4 * 64);
             let mut words = [0u32; 64];
@@ -509,29 +562,64 @@ mod tests {
         }
     }
 
-    // `seek` lands on the start of the block and discards a half-read buffer.
-    // The counter has four distinct nonzero words, so each word's position in
-    // the little-endian split is pinned.
+    // `seek` lands on the start of the block and discards a half-read buffer,
+    // a single block or a whole kernel step. The counter has four distinct
+    // nonzero words, so each word's position in the little-endian split is
+    // pinned.
     #[test]
     fn seek_addresses_blocks_and_discards_buffer() {
         let key = [42, 7];
-        let mut r = Philox::new(key, 0);
-        r.next_u32(); // leave three buffered words behind
-        r.seek(0x0000_0003_0000_0002_0000_0001_0000_0004);
-        for want in philox4x32_10([4, 1, 2, 3], key) {
-            assert_eq!(r.next_u32(), want);
+        for read in [1, 4 * usize::from(SINGLES) + 5] {
+            let mut r = Philox::new(key, 0);
+            for _ in 0..read {
+                r.next_u32();
+            }
+            r.seek(0x0000_0003_0000_0002_0000_0001_0000_0004);
+            for want in philox4x32_10([4, 1, 2, 3], key) {
+                assert_eq!(r.next_u32(), want, "read {read}");
+            }
+        }
+    }
+
+    // `next_u32` is the block function in counter order, through the
+    // single-block refills, several kernel steps, the carry out of counter
+    // word 0 (where refills fall back to single blocks) and the 128-bit wrap.
+    #[test]
+    fn next_u32_is_the_block_stream() {
+        let key = [0x1234_5678, 0x9abc_def0];
+        let blocks = 2 * usize::from(SINGLES) + 4 * LANES;
+        for start in [0u128, 7, u128::from(u32::MAX) - 40, u128::MAX - 40] {
+            let mut r = Philox::new(key, start);
+            for b in 0..blocks as u128 {
+                let c = start.wrapping_add(b);
+                for want in philox4x32_10(counter_words(c), key) {
+                    assert_eq!(r.next_u32(), want, "start {start} block {b}");
+                }
+            }
         }
     }
 
     // The bulk paths (`fill_u32`, `fill_u32_inline`) must be invisible: same
     // words and same end state as a `next_u32` loop, from every in-block offset,
-    // across the multi-lane chunk boundary, and across the 128-bit counter wrap
-    // (lane counters carry).
+    // from offsets inside a single-block refill and inside a kernel step, across
+    // the multi-lane chunk boundary, and across the 128-bit counter wrap (lane
+    // counters carry).
     #[test]
     fn fill_u32_equals_next_u32_loop() {
         let mut buf = [0u32; 4 * LANES * 2 + 7];
         for start in [0u128, 5, u128::MAX - 9, (1u128 << 64) - 3] {
-            for skip in 0..4 {
+            let wide = 4 * usize::from(SINGLES); // first word of the first kernel step
+            for skip in [
+                0,
+                1,
+                2,
+                3,
+                wide - 1,
+                wide,
+                wide + 1,
+                wide + BUF - 1,
+                wide + BUF + 3,
+            ] {
                 for (len, inline) in [0, 1, 3, 4, 5, 4 * LANES - 1, 4 * LANES, buf.len()]
                     .into_iter()
                     .flat_map(|len| [(len, false), (len, true)])

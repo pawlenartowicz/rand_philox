@@ -43,7 +43,14 @@ fn round(ctr: [u32; 4], key: [u32; 2]) -> [u32; 4] {
 /// `u32` words. Returns the four output words.
 #[inline]
 #[must_use]
-pub fn philox4x32_10(ctr: [u32; 4], mut key: [u32; 2]) -> [u32; 4] {
+pub fn philox4x32_10(ctr: [u32; 4], key: [u32; 2]) -> [u32; 4] {
+    rounds(ctr, key)
+}
+
+/// Body of [`philox4x32_10`], always inlined, so `Philox::refill`'s block
+/// function carries the rounds itself and never calls `philox4x32_10`.
+#[inline(always)]
+pub(crate) fn rounds(ctr: [u32; 4], mut key: [u32; 2]) -> [u32; 4] {
     let mut c = round(ctr, key);
     for _ in 1..10 {
         key[0] = key[0].wrapping_add(PHILOX_W0);

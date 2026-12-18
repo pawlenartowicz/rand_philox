@@ -70,7 +70,7 @@ Everything except the two float helpers uses integer arithmetic only, the float 
 
 ## Performance
 
-`next_u32` generates one four-word block at a time. `fill_u32` and `fill_bytes` generate several blocks at once straight into the output, with no `unsafe` and no target-specific code: 16 blocks in a form the compiler vectorizes on x86_64 and aarch64, 4 on `wasm32` with `simd128`, and 2 elsewhere (including default `wasm32`). Compared with a `next_u32` loop they are about 2.9× faster on Apple M4, 2.3× on x86_64 (baseline SSE2), and 2.0× on default `wasm32` (wasmtime and V8). Use them when you need many words.
+`fill_u32` and `fill_bytes` generate several blocks at once straight into the output, with no `unsafe` and no target-specific code: 16 blocks in a form the compiler vectorizes on x86_64 and aarch64, 4 on `wasm32` with `simd128`, and 2 elsewhere (including default `wasm32`). `next_u32` buffers one such step (64 words on x86_64), so a long `next_u32` stream runs close to bulk speed: 2.07 ns per word against 1.60 for `fill_u32` on x86_64 (one core at 2.2 GHz). The first 8 refills after `new` or `seek` compute one block each, so a stream that reads only a few words does not pay for the rest. A `Philox` value is 304 bytes on x86_64, 64 on default `wasm32` and 96 with `simd128`.
 
 The crate picks no CPU features at runtime. `fill_u32_inline` is `fill_u32` marked always-inline, for callers that do: inlined into code compiled for wider SIMD, such as a [`pulp`](https://crates.io/crates/pulp) dispatch body running with AVX2 on x86_64, the bulk kernel is compiled for that instruction set instead of the SSE2 baseline. Elsewhere use `fill_u32`; inlining makes `wasm32` with `simd128` slower.
 

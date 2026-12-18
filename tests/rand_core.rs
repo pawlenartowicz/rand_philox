@@ -40,10 +40,12 @@ fn seed_from_u64_matches_from_u64_seed() {
 
 // `fill_bytes` is the little-endian word stream: whole words, then a partial
 // tail that consumes one whole word and keeps its leading bytes. The lengths
-// straddle the 256-byte bulk chunk, from a block-aligned and a mid-block start.
+// straddle the 256-byte bulk chunk, from a block-aligned and a mid-block start,
+// and from inside `next_u32`'s multi-block buffer (past its 32 single-block
+// words).
 #[test]
 fn fill_bytes_is_the_le_word_stream() {
-    for skip in [0, 1] {
+    for skip in [0, 1, 33, 70] {
         for len in [0usize, 1, 6, 16, 255, 256, 257, 1029] {
             let mut a = Philox::from_seed([7u8; 24]);
             for _ in 0..skip {
