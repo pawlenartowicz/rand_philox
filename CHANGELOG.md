@@ -2,6 +2,13 @@
 
 All notable changes to this crate will be documented in this file.
 
+## [0.3.2] — 2026-12-25
+
+Every method returns the same words as in 0.3.1. The library code and the public API are unchanged.
+
+- Tests: literal output words of `from_u64_seed`, `from_u64_seed_stream` and `bounded` are pinned, computed with a separate implementation.
+- CI: a release publishes only after the full CI run passes and the tag matches the version in `Cargo.toml`. The publish job's actions are pinned to commit SHAs, and the job no longer builds the crate. Workflow tokens are read-only by default. The licence, source and ban checks now block.
+
 ## [0.3.1] — 2026-12-18
 
 Every method returns the same words as in 0.3.0. Times below: one P-core of an Intel Core Ultra 7 265H at 2.2 GHz; `wasm32` under wasmtime and Node 22.

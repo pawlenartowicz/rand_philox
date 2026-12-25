@@ -562,6 +562,41 @@ mod tests {
         }
     }
 
+    // Literal words of the public streams, computed with a separate Python
+    // implementation of Philox4x32-10 and SplitMix64. The other tests build their
+    // expected values from this crate's own functions, so an edit to both sides
+    // passes there and fails here. A changed value changes every caller's draws.
+    #[test]
+    fn output_words_are_frozen() {
+        let mut r = Philox::from_u64_seed(42);
+        for want in [
+            0xab6a_d131,
+            0x1c99_eeec,
+            0x63ab_0e52,
+            0x814f_552f,
+            0xcd97_eaa9,
+        ] {
+            assert_eq!(r.next_u32(), want);
+        }
+        let mut r = Philox::from_u64_seed_stream(42, 7);
+        for want in [0xaa14_7198, 0xba12_f65b, 0x17d9_f148, 0x116e_17c6] {
+            assert_eq!(r.next_u32(), want);
+        }
+        // The second bound rejects two words on the way to these four draws.
+        for (n, draws) in [
+            (1000, [669, 111, 389, 505]),
+            (
+                3_000_000_000,
+                [335_171_506, 1_167_986_569, 2_409_297_941, 1_273_828_777],
+            ),
+        ] {
+            let mut r = Philox::from_u64_seed(42);
+            for want in draws {
+                assert_eq!(r.bounded(NonZeroU32::new(n).unwrap()), want, "bounded({n})");
+            }
+        }
+    }
+
     // `seek` lands on the start of the block and discards a half-read buffer,
     // a single block or a whole kernel step. The counter has four distinct
     // nonzero words, so each word's position in the little-endian split is
